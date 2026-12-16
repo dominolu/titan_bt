@@ -5,7 +5,9 @@ mod engine;
 mod matching;
 mod portfolio;
 
-pub use data::{Asset, BarData, BarInput, Funding, Settlement};
+pub use data::{
+    Asset, BarData, BarInput, Column, Funding, Settlement, SharedBarInput, TerminalEvent,
+};
 pub use engine::{BarBacktest, Event, EventKind, RecordLevel, Snapshot, Target};
 pub use matching::{Order, OrderKind};
 pub use portfolio::{Account, AccountKind, Position};

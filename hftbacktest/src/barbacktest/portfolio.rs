@@ -21,7 +21,7 @@ pub struct Account {
     pub kind: AccountKind,
     pub cash: f64,
     pub positions: Vec<Position>,
-    pub(super) active: BTreeSet<usize>,
+    pub(super) active: BTreeSet<(u64, usize)>,
 }
 
 impl Account {
@@ -40,7 +40,7 @@ impl Account {
     pub(super) fn totals(&self, assets: &[Asset]) -> (f64, f64, f64, f64, f64) {
         let (mut equity, mut gross, mut net, mut margin, mut maintenance) =
             (self.cash, 0.0, 0.0, 0.0, 0.0);
-        for &index in &self.active {
+        for &(_, index) in &self.active {
             let (position, asset) = (self.positions[index], &assets[index]);
             let exposure = position.quantity * position.mark * asset.multiplier;
             gross += exposure.abs();
@@ -107,9 +107,9 @@ impl Account {
             return Err(Error::Funds);
         }
         if old == 0.0 && new != 0.0 {
-            self.active.insert(index);
+            self.active.insert((asset.id, index));
         } else if new == 0.0 && old != 0.0 {
-            self.active.remove(&index);
+            self.active.remove(&(asset.id, index));
         }
         self.cash = cash;
         position.quantity = new;

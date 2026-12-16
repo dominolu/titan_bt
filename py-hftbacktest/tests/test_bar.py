@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from numba import njit
 
-from titan_bt import BarAsset, BarBacktest, BarData, EventKind, FundingEvent, SettlementEvent
+from titan_bt import BarAsset, BarBacktest, BarData, EventKind, FundingEvent, OrderKind, SettlementEvent, performance
 
 
 def bars(close, *, assets=None, open_=None, high=None, low=None, open_times=None, **options):
@@ -160,6 +160,129 @@ class BarTest(unittest.TestCase):
                 bt.next_frame()
                 self.assertEqual(bt.positions()[0], 1)
                 self.assertAlmostEqual(bt.equity(), 1009.956)
+
+    def test_intrabar_order_does_not_use_other_asset_close(self):
+        for columns in ([0, 1], [1, 0]):
+            a, b = columns.index(0), columns.index(1)
+            order = lambda values: np.array(values)[:, columns]
+            with bars(
+                order([[100, 100], [100, 100], [150, 100]]),
+                open_=order([[100, 100], [100, 100], [100, 100]]),
+                high=order([[100, 100], [100, 100], [150, 100]]),
+                low=order([[100, 100], [100, 100], [100, 60]]),
+                assets=[BarAsset(i, leverage=2, fee_rate=0) for i in columns],
+            ) as data:
+                with BarBacktest(data, 100, account="linear_perpetual") as bt:
+                    self.assertEqual(bt.next_frame(), 0)
+                    self.assertEqual(bt.submit_order(1, a, 1), 0)
+                    self.assertEqual(bt.next_frame(), 0)
+                    self.assertEqual(bt.submit_order(2, b, 2, OrderKind.LIMIT, 60), 0)
+                    self.assertEqual(bt.next_frame(), 0)
+                    self.assertEqual(bt.order_status(2), EventKind.REJECTED)
+                    self.assertEqual(bt.position(b), 0)
+                    self.assertEqual(bt.available_margin(), 75)
+
+    def test_liquidation_cancels_pending_rebalance(self):
+        with bars([[100], [100], [70]],
+                  assets=[BarAsset(0, leverage=2, maintenance_rate=0.4, fee_rate=0)]) as data:
+            with BarBacktest(data, 100, account="linear_perpetual", liquidation_fee=0) as bt:
+                bt.next_frame()
+                self.assertEqual(bt.submit_order(1, 0, 2), 0)
+                bt.next_frame()
+                self.assertEqual(bt.rebalance_qty(np.array([1.0])), 0)
+                self.assertEqual(bt.next_frame(), 0)
+                self.assertEqual(bt.position(0), 0)
+                np.testing.assert_array_equal(
+                    bt.events()["kind"], [EventKind.FILLED, EventKind.LIQUIDATION, EventKind.TARGET_MISS],
+                )
+                self.assertEqual(bt.snapshots()[-1]["liquidation_enabled"], 1)
+
+    def test_bankruptcy_keeps_terminal_close_snapshot(self):
+        with bars([[100], [100], [40]], open_=[[100], [100], [100]],
+                  high=[[100], [100], [100]], low=[[100], [100], [40]],
+                  assets=[BarAsset(0, leverage=2, fee_rate=0)]) as data:
+            with BarBacktest(data, 100, account="linear_perpetual") as bt:
+                bt.next_frame()
+                self.assertEqual(bt.submit_order(1, 0, 2), 0)
+                self.assertEqual(bt.next_frame(), 0)
+                self.assertEqual(bt.next_frame(), -6)
+                self.assertEqual(bt.next_frame(), -6)
+                self.assertEqual(bt.snapshots()[-1]["equity"], -20)
+
+    def test_intrabar_settlement_and_unpriced_delisting(self):
+        for price in (120, None):
+            with bars([[100], [100], [np.nan]], valid=[[1], [1], [0]],
+                      settlements=[SettlementEvent(15, 0, price)]) as data:
+                with BarBacktest(data, 1000) as bt:
+                    bt.next_frame()
+                    self.assertEqual(bt.submit_order(1, 0, 1), 0)
+                    self.assertEqual(bt.next_frame(), 0)
+                    events = bt.events()
+                    self.assertEqual(events[0]["timestamp"], 10)
+                    self.assertEqual(events[1]["timestamp"], 15)
+                    self.assertEqual(bt.next_frame(), 0)
+                    self.assertEqual(bt.next_frame(), 1)
+                    if price is None:
+                        self.assertEqual(bt.position(0), 1)
+                        self.assertEqual(bt.snapshots()[-1]["incomplete"], 1)
+                        self.assertEqual(bt.snapshots()[-1]["stale_positions"], 1)
+                        self.assertEqual(events[1]["kind"], EventKind.UNPRICED_DELISTING)
+                    else:
+                        self.assertEqual(bt.position(0), 0)
+                        self.assertAlmostEqual(bt.cash(), 1019.96)
+                        self.assertEqual(bt.snapshots()[-1]["incomplete"], 0)
+                        self.assertEqual(events[1]["kind"], EventKind.SETTLEMENT)
+
+    def test_funding_marker_and_pnl_attribution(self):
+        with bars([[100], [100], [105]], assets=[BarAsset(0, leverage=2)],
+                  funding=[FundingEvent(15, 0, 0.01, 100)]) as data:
+            with BarBacktest(data, 1000, account="linear_perpetual") as bt:
+                bt.next_frame()
+                self.assertEqual(bt.submit_order(1, 0, 1), 0)
+                self.assertEqual(bt.next_frame(), 0)
+                self.assertEqual(bt.next_frame(), 0)
+                snaps = bt.snapshots()
+                self.assertEqual(snaps[-1]["intrabar_funding_approximation"], 1)
+                self.assertEqual(snaps[-1]["liquidation_enabled"], 0)
+                metrics = performance(snaps, periods_per_year=2)
+                self.assertAlmostEqual(metrics["turnover"], 100 / snaps["equity"][:2].mean())
+                self.assertAlmostEqual(metrics["pnl_attribution"]["price_pnl"], 5)
+                self.assertAlmostEqual(metrics["pnl_attribution"]["fees"], -0.04)
+                self.assertAlmostEqual(metrics["pnl_attribution"]["funding"], -1)
+
+    def test_future_prices_do_not_change_past_state(self):
+        histories = []
+        for future_price in (50, 1000):
+            with bars([[100], [110], [future_price]]) as data:
+                with BarBacktest(data, 1000) as bt:
+                    bt.next_frame()
+                    self.assertEqual(bt.rebalance_weight(np.array([0.5])), 0)
+                    bt.next_frame()
+                    histories.append(bt.snapshots())
+        np.testing.assert_array_equal(*histories)
+
+    def test_immutable_input_and_numba_query_buffers(self):
+        @njit(nogil=True)
+        def query(bt):
+            assert bt.next_frame() == 0
+            assert bt.submit_order(80, 0, 2) == 0
+            assert bt.next_frame() == 0
+            out = np.empty(1, dtype=np.float64)
+            assert bt.positions_into(out) == 0
+            assert bt.positions_into(np.empty(1, dtype=np.uint8)) < 0
+            assert bt.positions_into(bt.positions()) < 0
+            return out[0], bt.orders()
+
+        p = np.frombuffer(np.array([100.0, 101.0]).tobytes(), dtype=np.float64).reshape(2, 1)
+        with BarData([10, 20], [0, 10], p, p, p, p, np.ones_like(p), [BarAsset(0)]) as data:
+            with BarBacktest(data, 1000) as bt:
+                del p
+                data.close()
+                held, orders = query(bt.strategy)
+                self.assertEqual(held, 2)
+                self.assertEqual(orders["id"][0], 80)
+                self.assertEqual(orders["status"][0], EventKind.FILLED)
+                np.testing.assert_array_equal(bt.orders(), orders)
 
     def test_invalid_data(self):
         with self.assertRaises(ValueError):

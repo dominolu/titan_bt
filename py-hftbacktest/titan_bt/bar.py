@@ -1,16 +1,16 @@
 """Shared OHLCV data, portfolio backtests and Numba strategy handles."""
 
 from ctypes import (
-    CDLL, Structure, c_double, c_int64, c_uint8, c_uint64, c_void_p,
+    CDLL, PyDLL, Structure, py_object, c_double, c_int64, c_uint8, c_uint64, c_void_p,
 )
 from dataclasses import dataclass
 from enum import IntEnum
 from weakref import finalize
 
 import numpy as np
-from numba import int64, uint64
+from numba import int64, types, uint64
 from numba.experimental import jitclass
-from numba.extending import intrinsic
+from numba.extending import intrinsic, overload
 
 from hftbacktest import _hftbacktest
 
@@ -29,7 +29,9 @@ def _native(name, arguments, result=c_int64):
     return function
 
 
-_data_create = _native("data_create", [c_void_p])
+_data_create = PyDLL(_hftbacktest.__file__).titan_bar_data_create_immutable
+_data_create.argtypes = [c_void_p, py_object, c_uint64]
+_data_create.restype = c_int64
 _data_close = _native("data_close", [c_uint64])
 _create = _native("create", [c_uint64, c_uint8, c_double, c_uint8, c_uint8, c_double])
 _close = _native("close", [c_uint64])
@@ -46,8 +48,9 @@ _order = _native("order", [
 ])
 _cancel = _native("cancel", [c_uint64, c_uint64])
 _order_status = _native("order_status", [c_uint64, c_uint64])
+_orders = _native("orders", [c_uint64, c_void_p, c_uint64])
 _record_len = _native("record_len", [c_uint64, c_uint8])
-_snapshots = _native("snapshots", [c_uint64, c_void_p, c_uint64])
+_snapshots = _native("snapshots_extended", [c_uint64, c_void_p, c_uint64])
 _events = _native("events", [c_uint64, c_void_p, c_uint64])
 _history = _native("position_history", [c_uint64, c_void_p, c_uint64])
 
@@ -71,6 +74,7 @@ class EventKind(IntEnum):
     SETTLEMENT = 6
     LIQUIDATION = 7
     TARGET_MISS = 8
+    UNPRICED_DELISTING = 9
 
 
 class _DataInput(Structure):
@@ -108,7 +112,7 @@ class FundingEvent:
 class SettlementEvent:
     timestamp: int
     asset: int
-    price: float
+    price: float | None
 
 
 _ASSET = np.dtype(
@@ -126,11 +130,14 @@ _SNAPSHOT = np.dtype([
     ("timestamp", "i8"), ("cash", "f8"), ("equity", "f8"), ("gross_exposure", "f8"),
     ("net_exposure", "f8"), ("initial_margin", "f8"), ("available_margin", "f8"),
     ("stale_positions", "u8"), ("fees", "f8"), ("funding_cash_flow", "f8"),
+    ("traded_notional", "f8"), ("liquidation_enabled", "u8"),
+    ("intrabar_funding_approximation", "u8"), ("incomplete", "u8"),
 ], align=True)
 _EVENT = np.dtype([
     ("timestamp", "i8"), ("asset", "u8"), ("order", "u8"), ("kind", "u8"),
     ("quantity", "f8"), ("price", "f8"), ("amount", "f8"),
 ], align=True)
+_ORDER_STATUS = np.dtype([("id", "u8"), ("status", "u8")], align=True)
 _POSITION = np.dtype([
     ("quantity", "f8"), ("average_price", "f8"), ("realized_pnl", "f8"),
     ("mark", "f8"), ("stale", "u8"),
@@ -157,9 +164,20 @@ def _column(value, dtype, shape):
         or (source.dtype.kind == "u" and np.any(source > np.iinfo(np.int64).max))
     ):
         raise ValueError("timestamps must be integer UTC nanoseconds in the int64 range")
-    if dtype == "u1" and (source.dtype.kind not in "biu" or np.any((source != 0) & (source != 1))):
+    if dtype == "u1" and (
+        source.dtype.kind not in "biu"
+        or (source.dtype.itemsize != 1 or source.dtype.kind == "i")
+        and np.any((source != 0) & (source != 1))
+    ):
         raise ValueError("mask values must be boolean or 0/1 integers")
     return np.require(source, dtype=dtype, requirements=["C", "A"])
+
+
+def _bytes_owner(array):
+    owner = array
+    while isinstance(owner, (np.ndarray, memoryview)):
+        owner = owner.base if isinstance(owner, np.ndarray) else owner.obj
+    return owner if isinstance(owner, bytes) else None
 
 
 class BarData:
@@ -167,8 +185,8 @@ class BarData:
 
     Use per-asset opening timestamps or a single opening timestamp per frame.
     Funding and settlement asset numbers refer to the column index. Input arrays
-    must remain stable during construction. The returned object owns immutable
-    native storage independently of the input arrays.
+    must remain stable during construction. Columns backed by immutable bytes
+    are borrowed, and other columns are copied once into native storage.
     """
 
     def __init__(
@@ -181,9 +199,8 @@ class BarData:
         times = _column(timestamps, "i8", (len(timestamps),))
         shape = (len(times), len(assets))
         starts = np.asarray(open_times)
-        if starts.shape == (shape[0],):
-            starts = np.broadcast_to(starts[:, None], shape)
-        starts = _column(starts, "i8", shape)
+        expected = (shape[0],) if starts.ndim == 1 else shape
+        starts = _column(starts, "i8", expected)
         prices = [_column(field, "f8", shape) for field in (open_, high, low, close, volume)]
         mask = np.ones(shape, dtype="u1") if valid is None else _column(valid, "u1", shape)
         trade = mask if tradable is None else _column(tradable, "u1", shape)
@@ -193,7 +210,8 @@ class BarData:
             [(e.timestamp, e.asset, e.mark_price, e.rate) for e in funding], dtype=_INPUT_EVENT,
         )
         settlement_array = np.array(
-            [(e.timestamp, e.asset, e.price, 0.0) for e in settlements], dtype=_INPUT_EVENT,
+            [(e.timestamp, e.asset, 0.0 if e.price is None else e.price, e.price is None)
+             for e in settlements], dtype=_INPUT_EVENT,
         )
         descriptor = _DataInput(
             *shape, times.ctypes.data, starts.ctypes.data, *(p.ctypes.data for p in prices),
@@ -201,7 +219,9 @@ class BarData:
             meta.ctypes.data, len(funding_array), funding_array.ctypes.data,
             len(settlement_array), settlement_array.ctypes.data,
         )
-        self._handle = _check(_data_create(cast(byref(descriptor), c_void_p)))
+        columns = (times, starts, *prices, mask, trade, mark)
+        owners = tuple(_bytes_owner(column) for column in columns)
+        self._handle = _check(_data_create(cast(byref(descriptor), c_void_p), owners, starts.size))
         self.num_assets = shape[1]
         self._finalize = finalize(self, _data_close, self._handle)
 
@@ -228,6 +248,28 @@ def _readonly_array(typing_context, array):
         return value
 
     return signature, codegen
+
+
+def _copy_positions(handle, output):
+    if (not isinstance(output, np.ndarray) or output.ndim != 1
+            or output.dtype != np.dtype(np.float64) or not output.flags.c_contiguous
+            or not output.flags.writeable or not output.flags.aligned):
+        return -1
+    return _positions(handle, output.ctypes.data, len(output))
+
+
+@overload(_copy_positions)
+def _copy_positions_numba(handle, output):
+    if (isinstance(output, types.Array) and output.ndim == 1
+            and output.dtype == types.float64 and output.layout == "C"
+            and output.mutable):
+        def copy(handle, output):
+            return _positions(handle, output.ctypes.data, len(output))
+        return copy
+
+    def invalid_buffer(handle, output):
+        return -1
+    return invalid_buffer
 
 
 @jitclass([("_handle", uint64), ("num_assets", int64)])
@@ -262,9 +304,12 @@ class _StrategyHandle:
     def position(self, asset):
         return _position(self._handle, asset)
 
+    def positions_into(self, output):
+        return _copy_positions(self._handle, output)
+
     def positions(self):
         result = np.empty(self.num_assets, dtype=np.float64)
-        if _positions(self._handle, result.ctypes.data, len(result)) != 0:
+        if self.positions_into(result) != 0:
             raise ValueError("backtest positions are unavailable")
         return _readonly_array(result)
 
@@ -295,6 +340,15 @@ class _StrategyHandle:
     def order_status(self, order_id):
         return _order_status(self._handle, order_id)
 
+    def orders(self):
+        count = _record_len(self._handle, np.uint8(3))
+        if count < 0:
+            raise ValueError("backtest orders are unavailable")
+        result = np.empty(count, dtype=_ORDER_STATUS)
+        if _orders(self._handle, result.ctypes.data, count) != 0:
+            raise ValueError("backtest orders changed during the query")
+        return _readonly_array(result)
+
 
 class BarBacktest:
     """Owns an engine. Pass its strategy property to an @njit function.
@@ -322,6 +376,9 @@ class BarBacktest:
         if name.startswith("_"):
             raise AttributeError(name)
         return getattr(self.strategy, name)
+
+    def positions_into(self, output):
+        return _copy_positions(self._handle, output)
 
     def positions(self):
         result = self.strategy.positions()
@@ -352,6 +409,9 @@ class BarBacktest:
     def events(self):
         return self._records(1, _events, _EVENT)
 
+    def orders(self):
+        return self._records(3, _orders, _ORDER_STATUS)
+
     def position_history(self):
         return self._records(2, _history, _POSITION)
 
@@ -368,18 +428,37 @@ class BarBacktest:
 
 
 def performance(snapshots, *, periods_per_year):
-    """Annualized sample-return Sharpe, CAGR and positive maximum drawdown."""
+    """Annualized returns and turnover, and P&L in account currency."""
     equity = np.asarray(snapshots["equity"], dtype=np.float64)
     if periods_per_year <= 0 or not np.isfinite(periods_per_year):
         raise ValueError("periods_per_year must be positive and finite")
+    result = {
+        "cagr": np.nan, "sharpe": np.nan, "max_drawdown": np.nan,
+        "turnover": np.nan, "annualized_turnover": np.nan,
+        "pnl_attribution": {"price_pnl": np.nan, "fees": np.nan, "funding": np.nan},
+    }
     if len(equity) < 2:
-        return {"cagr": np.nan, "sharpe": np.nan, "max_drawdown": np.nan}
+        return result
     if not np.all(np.isfinite(equity) & (equity > 0.0)):
         raise ValueError("performance requires finite positive equity")
     returns = equity[1:] / equity[:-1] - 1
     deviation = np.std(returns, ddof=1) if len(returns) > 1 else np.nan
-    return {
+    result.update({
         "cagr": (equity[-1] / equity[0]) ** (periods_per_year / len(returns)) - 1,
         "sharpe": np.sqrt(periods_per_year) * np.mean(returns) / deviation if deviation > 0 else np.nan,
         "max_drawdown": np.max(1 - equity / np.maximum.accumulate(equity)),
-    }
+    })
+    columns = snapshots.dtype.names or ()
+    if "traded_notional" in columns:
+        notional = snapshots["traded_notional"]
+        result["turnover"] = (notional[-1] - notional[0]) / equity[:-1].mean()
+        result["annualized_turnover"] = result["turnover"] * periods_per_year / len(returns)
+    if "fees" in columns and "funding_cash_flow" in columns:
+        fees = snapshots["fees"][0] - snapshots["fees"][-1]
+        funding = snapshots["funding_cash_flow"][-1] - snapshots["funding_cash_flow"][0]
+        result["pnl_attribution"] = {
+            "price_pnl": equity[-1] - equity[0] - fees - funding,
+            "fees": fees,
+            "funding": funding,
+        }
+    return result

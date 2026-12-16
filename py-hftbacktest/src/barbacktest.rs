@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    marker::PhantomData,
     mem::{align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
     slice,
@@ -9,9 +10,15 @@ use std::{
     },
 };
 
+use pyo3::{
+    ffi::PyObject,
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
+
 use hftbacktest::barbacktest::{
-    AccountKind, Asset, BarBacktest, BarData, BarInput, Error, Funding, Order, OrderKind,
-    RecordLevel, Settlement, Target,
+    AccountKind, Asset, BarBacktest, BarData, BarInput, Column, Error, Funding, Order, OrderKind,
+    RecordLevel, Target, TerminalEvent,
 };
 
 type Engine = Arc<Mutex<BarBacktest>>;
@@ -136,80 +143,161 @@ unsafe fn input_slice<'a, T>(ptr: *const T, length: usize) -> Result<&'a [T], Er
     }
 }
 
+struct BytesColumn<T> {
+    owner: Py<PyBytes>,
+    address: usize,
+    length: usize,
+    element: PhantomData<T>,
+}
+
+impl<T> AsRef<[T]> for BytesColumn<T> {
+    fn as_ref(&self) -> &[T] {
+        // The extent and alignment were checked against immutable PyBytes.
+        let _owner = &self.owner;
+        unsafe { slice::from_raw_parts(self.address as *const T, self.length) }
+    }
+}
+
+// Used only for i64, f64, and u8, whose bit patterns are all valid.
+unsafe fn column<T: Copy + Send + Sync + 'static>(
+    ptr: *const T,
+    length: usize,
+    owners: Option<&Bound<'_, PyTuple>>,
+    index: usize,
+) -> Result<Column<T>, Error> {
+    if let Some(owners) = owners {
+        let item = owners.get_item(index).map_err(|_| Error::Data)?;
+        if !item.is_none() && length != 0 {
+            let owner = item.cast_into::<PyBytes>().map_err(|_| Error::Data)?;
+            let bytes = owner.as_bytes();
+            check_buffer(ptr, length)?;
+            let offset = (ptr as usize)
+                .checked_sub(bytes.as_ptr() as usize)
+                .ok_or(Error::Data)?;
+            if offset > bytes.len() || length > (bytes.len() - offset) / size_of::<T>() {
+                return Err(Error::Data);
+            }
+            return Ok(Column::Shared(Arc::new(BytesColumn {
+                owner: owner.unbind(),
+                address: ptr as usize,
+                length,
+                element: PhantomData,
+            })));
+        }
+    }
+    Ok(Column::Owned(unsafe { input_slice(ptr, length)? }.to_vec()))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn titan_bar_data_create(desc: *const DataInput) -> i64 {
+    entry(|| unsafe { create_data(desc, None, None) })
+}
+
+/// Called with PyDLL, which holds the GIL and keeps the owner tuple live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn titan_bar_data_create_immutable(
+    desc: *const DataInput,
+    owners: *mut PyObject,
+    open_times_length: u64,
+) -> i64 {
     entry(|| {
-        let d = &unsafe { input_slice(desc, 1)? }[0];
-        let rows = usize::try_from(d.frames).map_err(|_| Error::Data)?;
-        let cols = usize::try_from(d.assets).map_err(|_| Error::Data)?;
-        let length = rows.checked_mul(cols).ok_or(Error::Data)?;
-        let assets = unsafe { input_slice(d.metadata, cols)? }
-            .iter()
-            .map(|asset| Asset {
-                id: asset.id,
-                multiplier: asset.multiplier,
-                quantity_step: asset.quantity_step,
-                price_step: asset.price_step,
-                min_notional: asset.min_notional,
-                fee_rate: asset.fee_rate,
-                leverage: asset.leverage,
-                maintenance_rate: asset.maintenance_rate,
-            })
-            .collect();
-        let funding = unsafe {
-            input_slice(
-                d.funding,
-                usize::try_from(d.num_funding).map_err(|_| Error::Data)?,
-            )?
+        if owners.is_null() {
+            return Err(Error::Data);
         }
-        .iter()
-        .map(|event| {
-            Ok(Funding {
-                timestamp: event.timestamp,
-                asset: usize::try_from(event.asset).map_err(|_| Error::Data)?,
-                mark: event.price,
-                rate: event.rate,
-            })
-        })
-        .collect::<Result<_, Error>>()?;
-        let settlements = unsafe {
-            input_slice(
-                d.settlements,
-                usize::try_from(d.num_settlements).map_err(|_| Error::Data)?,
-            )?
+        let py = unsafe { Python::assume_attached() };
+        let owners = unsafe { Bound::<PyAny>::from_borrowed_ptr(py, owners) };
+        unsafe {
+            create_data(
+                desc,
+                Some(owners.cast::<PyTuple>().map_err(|_| Error::Data)?),
+                Some(open_times_length),
+            )
         }
-        .iter()
-        .map(|event| {
-            Ok(Settlement {
-                timestamp: event.timestamp,
-                asset: usize::try_from(event.asset).map_err(|_| Error::Data)?,
-                price: event.price,
-            })
-        })
-        .collect::<Result<_, Error>>()?;
-        let data = unsafe {
-            BarInput {
-                timestamps: input_slice(d.timestamps, rows)?.to_vec(),
-                open_times: input_slice(d.open_times, length)?.to_vec(),
-                open: input_slice(d.open, length)?.to_vec(),
-                high: input_slice(d.high, length)?.to_vec(),
-                low: input_slice(d.low, length)?.to_vec(),
-                close: input_slice(d.close, length)?.to_vec(),
-                volume: input_slice(d.volume, length)?.to_vec(),
-                valid: input_slice(d.valid, length)?.to_vec(),
-                tradable: input_slice(d.tradable, length)?.to_vec(),
-                mark: if d.mark.is_null() {
-                    None
-                } else {
-                    Some(input_slice(d.mark, length)?.to_vec())
-                },
-                assets,
-                funding,
-                settlements,
-            }
-        };
-        insert(&DATA, Arc::new(BarData::new(data)?))
     })
+}
+
+unsafe fn create_data(
+    desc: *const DataInput,
+    owners: Option<&Bound<'_, PyTuple>>,
+    open_times_length: Option<u64>,
+) -> Result<i64, Error> {
+    let d = &unsafe { input_slice(desc, 1)? }[0];
+    let rows = usize::try_from(d.frames).map_err(|_| Error::Data)?;
+    let cols = usize::try_from(d.assets).map_err(|_| Error::Data)?;
+    let length = rows.checked_mul(cols).ok_or(Error::Data)?;
+    let assets = unsafe { input_slice(d.metadata, cols)? }
+        .iter()
+        .map(|asset| Asset {
+            id: asset.id,
+            multiplier: asset.multiplier,
+            quantity_step: asset.quantity_step,
+            price_step: asset.price_step,
+            min_notional: asset.min_notional,
+            fee_rate: asset.fee_rate,
+            leverage: asset.leverage,
+            maintenance_rate: asset.maintenance_rate,
+        })
+        .collect();
+    let funding = unsafe {
+        input_slice(
+            d.funding,
+            usize::try_from(d.num_funding).map_err(|_| Error::Data)?,
+        )?
+    }
+    .iter()
+    .map(|event| {
+        Ok(Funding {
+            timestamp: event.timestamp,
+            asset: usize::try_from(event.asset).map_err(|_| Error::Data)?,
+            mark: event.price,
+            rate: event.rate,
+        })
+    })
+    .collect::<Result<_, Error>>()?;
+    let settlements = unsafe {
+        input_slice(
+            d.settlements,
+            usize::try_from(d.num_settlements).map_err(|_| Error::Data)?,
+        )?
+    }
+    .iter()
+    .map(|event| {
+        Ok(TerminalEvent {
+            timestamp: event.timestamp,
+            asset: usize::try_from(event.asset).map_err(|_| Error::Data)?,
+            price: (owners.is_none() || event.rate == 0.0).then_some(event.price),
+        })
+    })
+    .collect::<Result<_, Error>>()?;
+    let data = unsafe {
+        BarInput {
+            timestamps: column(d.timestamps, rows, owners, 0)?,
+            open_times: column(
+                d.open_times,
+                open_times_length
+                    .map_or(Ok(length), usize::try_from)
+                    .map_err(|_| Error::Data)?,
+                owners,
+                1,
+            )?,
+            open: column(d.open, length, owners, 2)?,
+            high: column(d.high, length, owners, 3)?,
+            low: column(d.low, length, owners, 4)?,
+            close: column(d.close, length, owners, 5)?,
+            volume: column(d.volume, length, owners, 6)?,
+            valid: column(d.valid, length, owners, 7)?,
+            tradable: column(d.tradable, length, owners, 8)?,
+            mark: if d.mark.is_null() {
+                None
+            } else {
+                Some(column(d.mark, length, owners, 9)?)
+            },
+            assets,
+            funding,
+            settlements,
+        }
+    };
+    insert(&DATA, Arc::new(BarData::from_columns(data)?))
 }
 
 #[unsafe(no_mangle)]
@@ -386,6 +474,36 @@ pub extern "C" fn titan_bar_order_status(handle: u64, id: u64) -> i64 {
 }
 
 #[repr(C)]
+pub struct OrderStatusOutput {
+    id: u64,
+    status: u64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn titan_bar_orders(
+    handle: u64,
+    output: *mut OrderStatusOutput,
+    length: u64,
+) -> i64 {
+    with_engine(handle, |bt| {
+        let orders = bt.orders();
+        if length != orders.len() as u64 {
+            return Err(Error::Data);
+        }
+        check_buffer(output, orders.len())?;
+        for (index, (id, kind)) in orders.enumerate() {
+            unsafe {
+                output.add(index).write(OrderStatusOutput {
+                    id,
+                    status: kind as u64,
+                })
+            };
+        }
+        Ok(0)
+    })
+}
+
+#[repr(C)]
 pub struct SnapshotOutput {
     timestamp: i64,
     cash: f64,
@@ -397,6 +515,15 @@ pub struct SnapshotOutput {
     stale_positions: u64,
     fees: f64,
     funding_cash_flow: f64,
+}
+
+#[repr(C)]
+pub struct SnapshotExtendedOutput {
+    account: SnapshotOutput,
+    traded_notional: f64,
+    liquidation_enabled: u64,
+    intrabar_funding_approximation: u64,
+    incomplete: u64,
 }
 
 #[repr(C)]
@@ -425,7 +552,43 @@ pub extern "C" fn titan_bar_record_len(handle: u64, kind: u8) -> i64 {
         0 => Ok(bt.snapshots.len() as i64),
         1 => Ok(bt.events.len() as i64),
         2 => Ok(bt.position_history.len() as i64),
+        3 => Ok(bt.orders().len() as i64),
         _ => Err(Error::Data),
+    })
+}
+
+impl From<&hftbacktest::barbacktest::Snapshot> for SnapshotOutput {
+    fn from(row: &hftbacktest::barbacktest::Snapshot) -> Self {
+        Self {
+            timestamp: row.timestamp,
+            cash: row.cash,
+            equity: row.equity,
+            gross_exposure: row.gross_exposure,
+            net_exposure: row.net_exposure,
+            initial_margin: row.initial_margin,
+            available_margin: row.available_margin,
+            stale_positions: row.stale_positions as u64,
+            fees: row.fees,
+            funding_cash_flow: row.funding_cash_flow,
+        }
+    }
+}
+
+unsafe fn copy_snapshots<T>(
+    handle: u64,
+    output: *mut T,
+    length: u64,
+    to_row: impl Fn(&hftbacktest::barbacktest::Snapshot) -> T,
+) -> i64 {
+    with_engine(handle, |bt| {
+        if length != bt.snapshots.len() as u64 {
+            return Err(Error::Data);
+        }
+        check_buffer(output, bt.snapshots.len())?;
+        for (index, row) in bt.snapshots.iter().enumerate() {
+            unsafe { output.add(index).write(to_row(row)) };
+        }
+        Ok(0)
     })
 }
 
@@ -435,29 +598,24 @@ pub unsafe extern "C" fn titan_bar_snapshots(
     output: *mut SnapshotOutput,
     length: u64,
 ) -> i64 {
-    with_engine(handle, |bt| {
-        if length != bt.snapshots.len() as u64 {
-            return Err(Error::Data);
-        }
-        check_buffer(output, bt.snapshots.len())?;
-        for (i, row) in bt.snapshots.iter().enumerate() {
-            unsafe {
-                output.add(i).write(SnapshotOutput {
-                    timestamp: row.timestamp,
-                    cash: row.cash,
-                    equity: row.equity,
-                    gross_exposure: row.gross_exposure,
-                    net_exposure: row.net_exposure,
-                    initial_margin: row.initial_margin,
-                    available_margin: row.available_margin,
-                    stale_positions: row.stale_positions as u64,
-                    fees: row.fees,
-                    funding_cash_flow: row.funding_cash_flow,
-                })
-            };
-        }
-        Ok(0)
-    })
+    unsafe { copy_snapshots(handle, output, length, |row| row.into()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn titan_bar_snapshots_extended(
+    handle: u64,
+    output: *mut SnapshotExtendedOutput,
+    length: u64,
+) -> i64 {
+    unsafe {
+        copy_snapshots(handle, output, length, |row| SnapshotExtendedOutput {
+            account: row.into(),
+            traded_notional: row.traded_notional,
+            liquidation_enabled: u64::from(row.liquidation_enabled),
+            intrabar_funding_approximation: u64::from(row.intrabar_funding_approximation),
+            incomplete: u64::from(row.incomplete),
+        })
+    }
 }
 
 #[unsafe(no_mangle)]

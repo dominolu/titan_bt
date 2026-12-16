@@ -27,6 +27,7 @@ pub enum EventKind {
     Settlement,
     Liquidation,
     TargetMiss,
+    UnpricedDelisting,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +54,10 @@ pub struct Snapshot {
     pub stale_positions: usize,
     pub fees: f64,
     pub funding_cash_flow: f64,
+    pub traded_notional: f64,
+    pub liquidation_enabled: bool,
+    pub intrabar_funding_approximation: bool,
+    pub incomplete: bool,
 }
 
 pub enum Target<'a> {
@@ -77,6 +82,9 @@ pub struct BarBacktest {
     funding: usize,
     fees: f64,
     funding_cash_flow: f64,
+    traded_notional: f64,
+    intrabar_funding_approximation: bool,
+    incomplete: bool,
     settlement: usize,
     terminated: Vec<bool>,
     level: RecordLevel,
@@ -113,6 +121,9 @@ impl BarBacktest {
             funding: 0,
             fees: 0.0,
             funding_cash_flow: 0.0,
+            traded_notional: 0.0,
+            intrabar_funding_approximation: false,
+            incomplete: false,
             settlement: 0,
             terminated: vec![false; n],
             level,
@@ -145,14 +156,22 @@ impl BarBacktest {
         self.order_status.get(&id).copied()
     }
 
+    pub fn orders(&self) -> impl ExactSizeIterator<Item = (u64, EventKind)> + '_ {
+        self.order_status.iter().map(|(&id, &kind)| (id, kind))
+    }
+
     pub fn liquidation_enabled(&self) -> bool {
         self.account.kind == AccountKind::LinearPerpetual && self.liquidation_fee.is_some()
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_at(self.timestamp().unwrap_or_default())
+    }
+
+    fn snapshot_at(&self, timestamp: i64) -> Snapshot {
         let (equity, gross, net, margin, _) = self.account.totals(&self.data.0.assets);
         Snapshot {
-            timestamp: self.timestamp().unwrap_or_default(),
+            timestamp,
             cash: self.account.cash,
             equity,
             gross_exposure: gross,
@@ -161,11 +180,15 @@ impl BarBacktest {
             available_margin: self.available() - self.reserved(None),
             fees: self.fees,
             funding_cash_flow: self.funding_cash_flow,
+            traded_notional: self.traded_notional,
+            liquidation_enabled: self.liquidation_enabled(),
+            intrabar_funding_approximation: self.intrabar_funding_approximation,
+            incomplete: self.incomplete,
             stale_positions: self
                 .account
                 .active
                 .iter()
-                .filter(|&&asset| self.positions()[asset].stale)
+                .filter(|&&(_, asset)| self.positions()[asset].stale)
                 .count(),
         }
     }
@@ -323,16 +346,18 @@ impl BarBacktest {
             return Ok(false);
         };
         let n = data.num_assets();
+        let mut target = self.target.take();
         let mut opening = Vec::new();
         if frame > 0 {
-            for i in 0..n {
+            for &i in &data.1 {
                 let row = frame * n + i;
                 if data.0.valid[row] != 0 {
-                    opening.push((data.0.open_times[row], data.0.assets[i].id, i));
+                    opening.push((data.open_time(row), data.0.assets[i].id, i));
                 }
             }
-            opening.sort_unstable();
-            let target = self.target.take();
+            if !opening.is_sorted() {
+                opening.sort_unstable();
+            }
             let mut start = 0;
             while start < opening.len() {
                 let time = opening[start].0;
@@ -340,6 +365,9 @@ impl BarBacktest {
                 self.apply_events(time)?;
                 self.expire(time, false);
                 for &(_, _, asset) in &opening[start..end] {
+                    if self.terminated[asset] {
+                        continue;
+                    }
                     let position = &mut self.account.positions[asset];
                     position.mark = data.0.open[frame * n + asset];
                     position.stale = false;
@@ -349,7 +377,17 @@ impl BarBacktest {
                     .map(|entry| entry.2)
                     .filter(|&i| data.0.tradable[frame * n + i] != 0 && !self.terminated[i])
                     .collect();
-                self.check_liquidation(time, &assets)?;
+                let liquidation = self.check_liquidation(time, &assets);
+                if liquidation == Err(Error::Insolvent) {
+                    self.record_snapshot(time);
+                }
+                if liquidation? {
+                    if let Some(cancelled) = target.take() {
+                        for (asset, qty) in cancelled.into_iter().enumerate() {
+                            self.target_miss(time, asset, qty - self.positions()[asset].quantity);
+                        }
+                    }
+                }
                 for &asset in &assets {
                     self.match_orders(asset, frame, time, true)?;
                 }
@@ -358,25 +396,41 @@ impl BarBacktest {
                 }
                 start = end;
             }
-            if let Some(target) = target {
-                for (asset, qty) in target.into_iter().enumerate() {
-                    let i = frame * n + asset;
-                    if data.0.tradable[i] == 0 || self.terminated[asset] {
-                        self.target_miss(close_time, asset, qty - self.positions()[asset].quantity);
-                    }
-                }
-            }
         }
         // Intrabar touches are modeled at the close, after timestamped funding and
         // settlement, since OHLC gives no time for a touch.
         self.apply_events(close_time)?;
+        if let Some(target) = target {
+            for &asset in &data.1 {
+                let row = frame * n + asset;
+                // An asset settled after its opening may already have executed
+                // its target. Only record misses for assets unable to open.
+                if data.0.tradable[row] == 0 {
+                    self.target_miss(
+                        close_time,
+                        asset,
+                        target[asset] - self.positions()[asset].quantity,
+                    );
+                }
+            }
+        }
         self.expire(close_time, false);
         let mut tradable = Vec::new();
-        for asset in 0..n {
+        for &asset in &data.1 {
             let row = frame * n + asset;
-            if frame > 0 && data.0.tradable[row] != 0 && !self.terminated[asset] {
+            if data.0.tradable[row] != 0 && !self.terminated[asset] {
+                tradable.push(asset);
+            }
+        }
+        // Match every asset against the same pre-close marks. Simultaneous
+        // intrabar fills compete for collateral in stable asset-ID order.
+        if frame > 0 {
+            for &asset in &tradable {
                 self.match_orders(asset, frame, close_time, false)?;
             }
+        }
+        for asset in 0..n {
+            let row = frame * n + asset;
             if self.terminated[asset] {
                 continue;
             }
@@ -389,18 +443,22 @@ impl BarBacktest {
                     .as_ref()
                     .map_or(data.0.close[row], |mark| mark[row]);
             }
-            if data.0.tradable[row] != 0 {
-                tradable.push(asset);
-            }
         }
         self.expire(close_time, true);
         self.frame = Some(frame);
-        self.check_liquidation(close_time, &tradable)?;
-        self.snapshots.push(self.snapshot());
+        let liquidation = self.check_liquidation(close_time, &tradable);
+        if liquidation.is_ok() || liquidation == Err(Error::Insolvent) {
+            self.record_snapshot(close_time);
+        }
+        liquidation?;
+        Ok(true)
+    }
+
+    fn record_snapshot(&mut self, time: i64) {
+        self.snapshots.push(self.snapshot_at(time));
         if self.level == RecordLevel::Full {
             self.position_history.push(self.positions().to_vec());
         }
-        Ok(true)
     }
 
     fn apply_events(&mut self, until: i64) -> Result<(), Error> {
@@ -429,6 +487,17 @@ impl BarBacktest {
                 self.account.cash = cash;
                 self.funding += 1;
                 self.funding_cash_flow += amount;
+                let frame = data
+                    .0
+                    .timestamps
+                    .partition_point(|&close| close < event.timestamp);
+                let row = frame * data.num_assets() + event.asset;
+                if data.0.tradable[row] != 0
+                    && data.open_time(row) < event.timestamp
+                    && event.timestamp < data.0.timestamps[frame]
+                {
+                    self.intrabar_funding_approximation = true;
+                }
                 self.record(Event {
                     timestamp: event.timestamp,
                     asset: event.asset,
@@ -449,16 +518,32 @@ impl BarBacktest {
                     self.retire(id, EventKind::Cancelled, event.timestamp);
                 }
                 let quantity = -self.positions()[event.asset].quantity;
-                if quantity != 0.0 {
-                    self.apply_fill(
-                        event.asset,
-                        quantity,
-                        event.price,
-                        event.timestamp,
-                        None,
-                        EventKind::Settlement,
-                        0.0,
-                    )?;
+                if let Some(price) = event.price {
+                    if quantity != 0.0 {
+                        self.apply_fill(
+                            event.asset,
+                            quantity,
+                            price,
+                            event.timestamp,
+                            None,
+                            EventKind::Settlement,
+                            0.0,
+                        )?;
+                    }
+                    self.account.positions[event.asset].mark = price;
+                    self.account.positions[event.asset].stale = false;
+                } else {
+                    self.incomplete = true;
+                    self.account.positions[event.asset].stale = true;
+                    self.record(Event {
+                        timestamp: event.timestamp,
+                        asset: event.asset,
+                        order: None,
+                        kind: EventKind::UnpricedDelisting,
+                        quantity: -quantity,
+                        price: self.positions()[event.asset].mark,
+                        amount: 0.0,
+                    });
                 }
                 self.terminated[event.asset] = true;
                 self.settlement += 1;
@@ -642,13 +727,14 @@ impl BarBacktest {
         Ok(())
     }
 
-    fn check_liquidation(&mut self, time: i64, assets: &[usize]) -> Result<(), Error> {
+    fn check_liquidation(&mut self, time: i64, assets: &[usize]) -> Result<bool, Error> {
         let data = Arc::clone(&self.data);
         let (equity, _, _, _, maintenance) = self.account.totals(&data.0.assets);
         if !equity.is_finite() {
             return Err(Error::Data);
         }
-        if self.liquidation_enabled() && equity <= maintenance {
+        let breached = self.liquidation_enabled() && equity <= maintenance;
+        if breached {
             for id in self.orders.keys().copied().collect::<Vec<_>>() {
                 self.retire(id, EventKind::Cancelled, time);
             }
@@ -670,7 +756,7 @@ impl BarBacktest {
         if self.account.totals(&data.0.assets).0 <= 0.0 {
             return Err(Error::Insolvent);
         }
-        Ok(())
+        Ok(breached)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -688,6 +774,7 @@ impl BarBacktest {
             .account
             .fill(asset, &self.data.0.assets[asset], quantity, price, fee)?;
         self.fees += amount;
+        self.traded_notional += quantity.abs() * price * self.data.0.assets[asset].multiplier;
         self.record(Event {
             timestamp,
             asset,

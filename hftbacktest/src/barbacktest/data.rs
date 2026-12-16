@@ -1,3 +1,5 @@
+use std::{ops::Deref, sync::Arc};
+
 use super::Error;
 
 #[derive(Clone, Debug)]
@@ -27,26 +29,77 @@ pub struct Settlement {
     pub price: f64,
 }
 
-pub struct BarInput {
-    pub timestamps: Vec<i64>,
-    pub open_times: Vec<i64>,
-    pub open: Vec<f64>,
-    pub high: Vec<f64>,
-    pub low: Vec<f64>,
-    pub close: Vec<f64>,
-    pub volume: Vec<f64>,
-    pub valid: Vec<u8>,
-    pub tradable: Vec<u8>,
-    pub mark: Option<Vec<f64>>,
-    pub assets: Vec<Asset>,
-    pub funding: Vec<Funding>,
-    pub settlements: Vec<Settlement>,
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalEvent {
+    pub timestamp: i64,
+    pub asset: usize,
+    pub price: Option<f64>,
 }
 
-pub struct BarData(pub(super) BarInput);
+pub enum Column<T> {
+    Owned(Vec<T>),
+    Shared(Arc<dyn AsRef<[T]> + Send + Sync>),
+}
+
+impl<T> Deref for Column<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Owned(values) => values,
+            Self::Shared(values) => values.as_ref().as_ref(),
+        }
+    }
+}
+
+pub struct BarInput<Times = Vec<i64>, Values = Vec<f64>, Mask = Vec<u8>, End = Settlement> {
+    pub timestamps: Times,
+    pub open_times: Times,
+    pub open: Values,
+    pub high: Values,
+    pub low: Values,
+    pub close: Values,
+    pub volume: Values,
+    pub valid: Mask,
+    pub tradable: Mask,
+    pub mark: Option<Values>,
+    pub assets: Vec<Asset>,
+    pub funding: Vec<Funding>,
+    pub settlements: Vec<End>,
+}
+
+pub type SharedBarInput = BarInput<Column<i64>, Column<f64>, Column<u8>, TerminalEvent>;
+
+pub struct BarData(pub(super) SharedBarInput, pub(super) Vec<usize>);
 
 impl BarData {
-    pub fn new(mut input: BarInput) -> Result<Self, Error> {
+    pub fn new(input: BarInput) -> Result<Self, Error> {
+        Self::from_columns(BarInput {
+            timestamps: Column::Owned(input.timestamps),
+            open_times: Column::Owned(input.open_times),
+            open: Column::Owned(input.open),
+            high: Column::Owned(input.high),
+            low: Column::Owned(input.low),
+            close: Column::Owned(input.close),
+            volume: Column::Owned(input.volume),
+            valid: Column::Owned(input.valid),
+            tradable: Column::Owned(input.tradable),
+            mark: input.mark.map(Column::Owned),
+            assets: input.assets,
+            funding: input.funding,
+            settlements: input
+                .settlements
+                .into_iter()
+                .map(|event| TerminalEvent {
+                    timestamp: event.timestamp,
+                    asset: event.asset,
+                    price: Some(event.price),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn from_columns(mut input: SharedBarInput) -> Result<Self, Error> {
         let n = input.assets.len();
         let size = n.checked_mul(input.timestamps.len()).ok_or(Error::Data)?;
         if n == 0
@@ -61,13 +114,10 @@ impl BarData {
             .iter()
             .any(|column| column.len() != size)
             || input.mark.as_ref().is_some_and(|mark| mark.len() != size)
-            || [
-                input.open_times.len(),
-                input.valid.len(),
-                input.tradable.len(),
-            ]
-            .iter()
-            .any(|length| *length != size)
+            || ![size, input.timestamps.len()].contains(&input.open_times.len())
+            || [input.valid.len(), input.tradable.len()]
+                .iter()
+                .any(|length| *length != size)
         {
             return Err(Error::Data);
         }
@@ -91,6 +141,13 @@ impl BarData {
                 return Err(Error::Configuration);
             }
         }
+        let open_column = |row: usize| {
+            if input.open_times.len() == input.timestamps.len() {
+                row / n
+            } else {
+                row
+            }
+        };
         for i in 0..size {
             let frame = i / n;
             if input.valid[i] > 1 || input.tradable[i] > input.valid[i] {
@@ -110,23 +167,29 @@ impl BarData {
                 || l > o.min(c)
                 || h < o.max(c)
                 || !nonnegative(v)
-                || input.open_times[i] >= input.timestamps[frame]
-                || (frame > 0 && input.open_times[i] < input.timestamps[frame - 1])
+                || input.open_times[open_column(i)] >= input.timestamps[frame]
+                || (frame > 0 && input.open_times[open_column(i)] < input.timestamps[frame - 1])
                 || input.mark.as_ref().is_some_and(|mark| !positive(mark[i]))
             {
                 return Err(Error::Data);
             }
         }
-        input
-            .funding
-            .sort_by_key(|event| (event.timestamp, event.asset));
-        input
-            .settlements
-            .sort_by_key(|event| (event.timestamp, event.asset));
+        input.funding.sort_by_key(|event| {
+            (
+                event.timestamp,
+                input.assets.get(event.asset).map(|asset| asset.id),
+            )
+        });
+        input.settlements.sort_by_key(|event| {
+            (
+                event.timestamp,
+                input.assets.get(event.asset).map(|asset| asset.id),
+            )
+        });
         let mut terminated = vec![None; n];
         for event in &input.settlements {
             if event.asset >= n
-                || !positive(event.price)
+                || event.price.is_some_and(|price| !positive(price))
                 || !in_range(&input.timestamps, event.timestamp)
                 || terminated[event.asset].replace(event.timestamp).is_some()
             {
@@ -148,17 +211,27 @@ impl BarData {
         }
         for (asset, time) in terminated.into_iter().enumerate() {
             if let Some(time) = time {
-                if input
-                    .timestamps
-                    .iter()
-                    .enumerate()
-                    .any(|(frame, close)| *close > time && input.tradable[frame * n + asset] != 0)
-                {
+                if input.timestamps.iter().enumerate().any(|(frame, _)| {
+                    let row = frame * n + asset;
+                    input.tradable[row] != 0 && input.open_times[open_column(row)] >= time
+                }) {
                     return Err(Error::Data);
                 }
             }
         }
-        Ok(Self(input))
+        let mut asset_order: Vec<_> = (0..n).collect();
+        asset_order.sort_unstable_by_key(|&asset| input.assets[asset].id);
+        Ok(Self(input, asset_order))
+    }
+
+    pub(super) fn open_time(&self, row: usize) -> i64 {
+        let input = &self.0;
+        let index = if input.open_times.len() == input.timestamps.len() {
+            row / self.num_assets()
+        } else {
+            row
+        };
+        input.open_times[index]
     }
 
     pub fn num_assets(&self) -> usize {
