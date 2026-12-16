@@ -3,7 +3,7 @@ requires = ["maturin~=1.7"]
 build-backend = "maturin"
 
 [project]
-name = "hftbacktest"
+name = "titan_bt"
 description = "A high-frequency trading and market-making backtesting tool accounts for limit orders, queue positions, and latencies, utilizing full tick data for trades and order books."
 readme = "README.rst"
 authors = [{ name = "nkaz001", email = "nkaz001@protonmail.com" }]
@@ -39,11 +39,13 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/nkaz001/hftbacktest"
+Repository = "https://github.com/dominolu/titan_bt"
 
 [project.optional-dependencies]
 databento = ["databento"]
 
 [tool.maturin]
+python-packages = ["hftbacktest", "titan_bt"]
+exclude = ["**/__pycache__/**"]
 include = [{ path = "rust-toolchain.toml", format = "sdist" }]
 module-name = "hftbacktest._hftbacktest"
