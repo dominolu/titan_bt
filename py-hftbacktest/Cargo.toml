@@ -1,5 +1,5 @@
 [package]
-name = "py-hftbacktest"
+name = "py-titan-bt"
 version = "2.4.4"
 edition = "2024"
 
@@ -13,5 +13,5 @@ live = ["hftbacktest/live"]
 
 [dependencies]
 pyo3 = { version = "0.27.2", features = ["extension-module"] }
-hftbacktest = { path = "../hftbacktest", default-features = false, features = ["backtest", "s3"] }
+hftbacktest = { package = "titan_bt", path = "../hftbacktest", default-features = false, features = ["backtest", "s3"] }
 hftbacktest-derive = { path = "../hftbacktest-derive" }

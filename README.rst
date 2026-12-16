@@ -1,6 +1,13 @@
-===========
-HftBacktest
-===========
+========
+titan_bt
+========
+
+Titan BT extends HftBacktest with a Rust OHLCV and portfolio backtest driven by
+Numba. The Python distribution and public Bar API use ``titan_bt``. Existing
+Tick code can still import the ``hftbacktest`` package.
+
+See `Bar usage and execution rules <docs/titan_bt_bar.md>`_.
+
 
 |codeql| |python| |pypi| |downloads| |rustc| |crates| |license| |docs| |roadmap| |github|
 

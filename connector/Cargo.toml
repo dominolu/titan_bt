@@ -10,7 +10,7 @@ binancespot = []
 bybit = []
 
 [dependencies]
-hftbacktest = { path = "../hftbacktest" }
+hftbacktest = { package = "titan_bt", path = "../hftbacktest" }
 tracing = "0.1.43"
 anyhow = "1.0.100"
 thiserror = "2.0.17"

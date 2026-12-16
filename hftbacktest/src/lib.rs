@@ -30,6 +30,9 @@
 #[cfg(any(feature = "backtest", doc))]
 pub mod backtest;
 
+/// Deterministic OHLCV and portfolio backtesting.
+pub mod barbacktest;
+
 /// Provides market depth implementations.
 pub mod depth;
 
